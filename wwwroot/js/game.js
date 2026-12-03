@@ -41,6 +41,33 @@ let yaw = 0;
 let pitch = 0;
 let frameTime = 0;
 let lastFrameAt = 0;
+let armMixer;
+let reloadAction;
+let reloadStartedAt = 0;
+let reloadMagazine;
+let weaponMagazineRig;
+let weaponMagazineObject;
+let weaponActionObject;
+let weaponActionBasePosition;
+let weaponActionBaseRotation;
+let weaponActionType = 'bolt';
+const reloadDuration = 2000;
+
+const weaponClass = {
+    pistol: new Set(['P226.glb', 'P320.glb', 'Revolver-AnsEmKwuu7.glb', 'Revolver.glb', 'SR1MP.glb']),
+    smg: new Set(['MPX.glb', 'Mpa.glb', 'Mpsd.glb']),
+    ar: new Set(['MDR.glb', 'MK14.glb']),
+    marksman: new Set(['M21 EBR.glb', 'Precision Rifle Chassis.glb', 'SRSA1.glb']),
+    launcher: new Set(['RPG Launcher.glb'])
+};
+
+const weaponScale = {
+    pistol: 0.56,
+    smg: 0.78,
+    ar: 0.92,
+    marksman: 1,
+    launcher: 0.98
+};
 let targets = [];
 let targetMeshes = [];
 let blockers = [];
@@ -78,10 +105,36 @@ export async function initialize(canvas, initialWeapon, dotNetCallback) {
 
     buildField();
     armsHolder = new THREE.Group();
-    armsHolder.position.set(0.11, -0.2, -0.8);
+    armsHolder.position.set(0.11, -0.32, -0.95);
     camera.add(armsHolder);
     weaponHolder = new THREE.Group();
     camera.add(weaponHolder);
+
+    reloadMagazine = new THREE.Group();
+    const magazineBody = new THREE.Mesh(
+        new THREE.BoxGeometry(0.065, 0.16, 0.045),
+        new THREE.MeshStandardMaterial({
+            color: 0x252927,
+            roughness: 0.42,
+            metalness: 0.28
+        })
+    );
+    reloadMagazine.add(magazineBody);
+    for (let rib = 0; rib < 5; rib++) {
+        const ribMesh = new THREE.Mesh(
+            new THREE.BoxGeometry(0.067, 0.006, 0.047),
+            new THREE.MeshStandardMaterial({ color: 0x151817, roughness: 0.5 })
+        );
+        ribMesh.position.y = 0.055 - rib * 0.022;
+        reloadMagazine.add(ribMesh);
+    }
+    reloadMagazine.visible = false;
+    reloadMagazine.traverse((part) => {
+        if (part.isMesh) {
+            part.castShadow = true;
+        }
+    });
+    camera.add(reloadMagazine);
 
     resizeHandler = resize;
     keyDownHandler = onKeyDown;
@@ -114,7 +167,7 @@ async function loadPlayerArms() {
             const url = new URL(candidate, document.baseURI).href;
             const gltf = await loader.loadAsync(url);
             const model = gltf.scene;
-        model.updateMatrixWorld(true);
+            model.updateMatrixWorld(true);
 
             const findNode = (name) => {
                 const normalizedName = name.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -154,6 +207,12 @@ async function loadPlayerArms() {
 
             const viewModelScale = 1 / weaponReferenceLength;
 
+            armMixer = new THREE.AnimationMixer(model);
+            const reloadClip = gltf.animations.find((clip) =>
+                clip.name.toLowerCase().includes('reload')
+            );
+            reloadAction = reloadClip ? armMixer.clipAction(reloadClip) : null;
+
             const pitchHolder = new THREE.Group();
             armsHolder.add(pitchHolder);
 
@@ -183,8 +242,8 @@ async function loadPlayerArms() {
                     part.frustumCulled = false;
                     part.castShadow = true;
                     part.receiveShadow = true;
-                    if (part.material.name === 'Shirt') {
-                        removeSleeveEndCap(part.geometry);
+                    if (part.material?.name?.toLowerCase() === 'shirt') {
+                        part.visible = false;
                     }
                 }
             });
@@ -236,6 +295,11 @@ export async function selectWeapon(fileName) {
 
     const request = ++weaponRequest;
     activeWeapon = fileName;
+    weaponMagazineRig = null;
+    weaponMagazineObject = null;
+    weaponActionObject = null;
+    weaponActionBasePosition = null;
+    weaponActionBaseRotation = null;
     removeChildren(weaponHolder);
 
     try {
@@ -267,23 +331,34 @@ export async function selectWeapon(fileName) {
             }
         });
         weaponHolder.add(model);
-        if (fileName === 'M21 EBR.glb') {
-            fitWeaponToHandTargets(model);
-        }
+        fitWeaponToHandTargets(model, fileName);
     } catch (error) {
         if (request === weaponRequest) {
             activeWeapon = '';
+            weaponMagazineRig = null;
+            weaponMagazineObject = null;
+            weaponActionObject = null;
+            weaponActionBasePosition = null;
+            weaponActionBaseRotation = null;
             const message = error instanceof Error ? error.message : String(error);
             await callback.invokeMethodAsync('ReportAssetError', fileName, message);
         }
     }
 }
 
-function fitWeaponToHandTargets(model) {
-    const foregrip = model.getObjectByName('handguard');
-    const grip = model.getObjectByName('grip');
-    if (!weaponHandTargets || !foregrip || !grip) {
-        throw new Error('The M21 model is missing the rig contact points needed for alignment.');
+function fitWeaponToHandTargets(model, fileName) {
+    const rearNames = ['grip', 'Pistol_Grip', 'grip_RDE', 'Grip', 'Grip_Left', 'Bottom_Grip_Ring', 'Side_Grip_Left'];
+    const frontNames = [
+        'handguard', 'Handguard_Short', 'MPX_Handguard', 'Handguard_Standard', 'Handguard_SD',
+        'Handguard', 'Grip_Sniper_Handguard', 'Barrel_Piccatiny', 'Barrel', 'slide', 'Slide',
+        'Charging_Handle', 'Bolt', 'Magnum_Barrel', 'Snub_38_Barrel'
+    ];
+
+    const findPart = (names) => names.map((name) => model.getObjectByName(name)).find(Boolean);
+    const rear = findPart(rearNames);
+    const front = findPart(frontNames);
+    if (!weaponHandTargets || !rear || !front) {
+        throw new Error(`${fileName} is missing usable grip and forward hand contact points.`);
     }
 
     weaponHolder.updateMatrixWorld(true);
@@ -291,15 +366,24 @@ function fitWeaponToHandTargets(model) {
         const point = new THREE.Box3().setFromObject(part, true).getCenter(new THREE.Vector3());
         return weaponHolder.worldToLocal(point);
     };
-    const sourceRear = getContactPoint(grip);
-    const sourceFront = getContactPoint(foregrip);
+    const sourceRear = getContactPoint(rear);
+    const sourceFront = getContactPoint(front);
     const sourceSpan = sourceFront.clone().sub(sourceRear);
     const targetSpan = weaponHandTargets.front.clone().sub(weaponHandTargets.rear);
     if (sourceSpan.lengthSq() === 0 || targetSpan.lengthSq() === 0) {
-        throw new Error('The M21 hand contact points are invalid.');
+        throw new Error(`${fileName} hand contact points are invalid.`);
     }
 
-    const fitScale = targetSpan.length() / sourceSpan.length();
+    const kind = weaponClass.pistol.has(fileName)
+        ? 'pistol'
+        : weaponClass.smg.has(fileName)
+            ? 'smg'
+            : weaponClass.ar.has(fileName)
+                ? 'ar'
+                : weaponClass.launcher.has(fileName)
+                    ? 'launcher'
+                    : 'marksman';
+    const fitScale = (targetSpan.length() / sourceSpan.length()) * weaponScale[kind];
     const fitRotation = new THREE.Quaternion().setFromUnitVectors(
         sourceSpan.normalize(),
         targetSpan.normalize()
@@ -311,10 +395,42 @@ function fitWeaponToHandTargets(model) {
         .sub(sourceRear.multiplyScalar(fitScale).applyQuaternion(fitRotation));
     weaponHolder.add(fitGroup);
     fitGroup.add(model);
+
+    weaponMagazineRig = null;
+    weaponMagazineObject = null;
+    weaponActionObject = null;
+
+    const magazineNames = kind === 'pistol'
+        ? ['Magazine', 'Magazine_Standard', 'Cylinder', 'Revolving_Cylinder']
+        : ['Magazine_Standard', 'Magazine_30_Round_PMAG', 'Plastic_Mags', 'Magazine', 'Magazines'];
+    const magazine = findPart(magazineNames);
+    if (magazine) {
+        weaponMagazineRig = new THREE.Group();
+        fitGroup.updateMatrixWorld(true);
+        fitGroup.add(weaponMagazineRig);
+        weaponMagazineRig.attach(magazine);
+        weaponMagazineObject = magazine;
+    }
+
+    const actionNames = kind === 'pistol'
+        ? ['slide', 'Slide', 'Revolving_Cylinder', 'Cylinder', 'Bolt_1']
+        : ['Bolt', 'Bolt_1', 'bolt', 'Bolt_Assembly', 'Charging_Handle', 'Bolt_Ball'];
+    weaponActionObject = findPart(actionNames);
+    weaponActionBasePosition = weaponActionObject ? weaponActionObject.position.clone() : null;
+    weaponActionBaseRotation = weaponActionObject ? weaponActionObject.rotation.clone() : null;
+    weaponActionType = kind === 'pistol'
+        ? (weaponActionObject?.name?.toLowerCase().includes('cylinder') ? 'cylinder' : 'slide')
+        : 'bolt';
 }
 
 export function setMenuMode() {
     playing = false;
+    reloading = false;
+    reloadStartedAt = 0;
+    reloadAction?.stop();
+    if (reloadMagazine) {
+        reloadMagazine.visible = false;
+    }
     keys.clear();
     if (document.pointerLockElement === renderer?.domElement) {
         document.exitPointerLock();
@@ -326,6 +442,8 @@ export async function startMatch(fileName) {
     playing = true;
     victory = false;
     reloading = false;
+    reloadStartedAt = 0;
+    reloadAction?.stop();
     ammo = magazineSize;
     yaw = 0;
     pitch = 0;
@@ -569,6 +687,8 @@ function animate(now) {
     const delta = Math.min((now - (lastFrameAt || now)) / 1000, 0.05);
     lastFrameAt = now;
     frameTime += delta;
+    armMixer?.update(delta);
+    updateReloadAnimation(now);
     if (playing && pointerLocked) {
         updateMovement(delta);
     }
@@ -708,6 +828,14 @@ function reload() {
             return;
         }
         reloading = true;
+        reloadStartedAt = performance.now();
+        if (reloadAction) {
+            reloadAction.reset();
+            reloadAction.setLoop(THREE.LoopOnce, 1);
+            reloadAction.clampWhenFinished = true;
+            reloadAction.setEffectiveTimeScale(reloadAction.getClip().duration / (reloadDuration / 1000));
+            reloadAction.play();
+        }
         window.setTimeout(async () => {
             if (!playing) {
                 reloading = false;
@@ -719,8 +847,97 @@ function reload() {
                 console.error('Could not complete the reload in the C# game state.', error);
             }
             reloading = false;
-        }, 720);
+            reloadStartedAt = 0;
+            if (reloadMagazine) {
+                reloadMagazine.visible = false;
+            }
+            if (weaponMagazineRig && weaponMagazineObject) {
+                weaponMagazineRig.position.set(0, 0, 0);
+                weaponMagazineRig.rotation.set(0, 0, 0);
+                weaponMagazineObject.visible = true;
+            }
+            if (weaponActionObject && weaponActionBasePosition && weaponActionBaseRotation) {
+                weaponActionObject.position.copy(weaponActionBasePosition);
+                weaponActionObject.rotation.copy(weaponActionBaseRotation);
+            }
+        }, reloadDuration);
     }).catch((error) => console.error('Could not begin the reload in the C# game state.', error));
+}
+
+function getActiveWeaponKind() {
+    if (weaponClass.pistol.has(activeWeapon)) return 'pistol';
+    if (weaponClass.smg.has(activeWeapon)) return 'smg';
+    if (weaponClass.ar.has(activeWeapon)) return 'ar';
+    if (weaponClass.launcher.has(activeWeapon)) return 'launcher';
+    return 'marksman';
+}
+
+function updateReloadAnimation(now) {
+    if (!reloadStartedAt) {
+        if (reloadMagazine) reloadMagazine.visible = false;
+        return;
+    }
+
+    const progress = THREE.MathUtils.clamp((now - reloadStartedAt) / reloadDuration, 0, 1);
+    const kind = getActiveWeaponKind();
+    reloadMagazine.visible = false;
+
+    if (weaponMagazineRig && weaponMagazineObject) {
+        if (weaponActionType === 'cylinder') {
+            if (progress < 0.12) {
+                weaponMagazineRig.position.set(0, 0, 0);
+                weaponMagazineRig.rotation.set(0, 0, 0);
+            } else if (progress < 0.58) {
+                const open = THREE.MathUtils.smoothstep((progress - 0.12) / 0.46, 0, 1);
+                weaponMagazineRig.position.set(open * 0.08, 0, open * 0.06);
+                weaponMagazineRig.rotation.set(open * 0.55, 0, open * 0.28);
+            } else {
+                const close = 1 - THREE.MathUtils.smoothstep((progress - 0.58) / 0.42, 0, 1);
+                weaponMagazineRig.position.set(close * 0.08, 0, close * 0.06);
+                weaponMagazineRig.rotation.set(close * 0.55, 0, close * 0.28);
+            }
+            weaponMagazineObject.visible = true;
+        } else {
+            if (progress < 0.08) {
+                weaponMagazineRig.position.set(0, 0, 0);
+                weaponMagazineRig.rotation.set(0, 0, 0);
+                weaponMagazineObject.visible = true;
+            } else if (progress < 0.48) {
+                const out = THREE.MathUtils.smoothstep((progress - 0.08) / 0.40, 0, 1);
+                const drop = kind === 'pistol' ? 0.22 : kind === 'smg' ? 0.28 : kind === 'marksman' ? 0.34 : 0.30;
+                weaponMagazineRig.position.set(-out * 0.08, -out * drop, out * 0.08);
+                weaponMagazineRig.rotation.set(out * 0.42, 0, -out * 0.58);
+                weaponMagazineObject.visible = out < 0.88;
+            } else if (progress < 0.58) {
+                weaponMagazineObject.visible = false;
+            } else {
+                const incoming = THREE.MathUtils.smoothstep((progress - 0.58) / 0.42, 0, 1);
+                weaponMagazineObject.visible = true;
+                const drop = kind === 'pistol' ? 0.22 : kind === 'smg' ? 0.28 : kind === 'marksman' ? 0.34 : 0.30;
+                weaponMagazineRig.position.set(-0.08 * (1 - incoming), -drop * (1 - incoming), 0.08 * (1 - incoming));
+                weaponMagazineRig.rotation.set(0.42 * (1 - incoming), 0, -0.58 * (1 - incoming));
+            }
+        }
+    }
+
+    if (weaponActionObject) {
+        const actionBack = progress >= 0.18 && progress < 0.58
+            ? THREE.MathUtils.smoothstep((progress - 0.18) / 0.40, 0, 1)
+            : progress >= 0.58
+                ? 1 - THREE.MathUtils.smoothstep((progress - 0.58) / 0.32, 0, 1)
+                : 0;
+        if (weaponActionType === 'slide') {
+            weaponActionObject.position.copy(weaponActionBasePosition);
+            weaponActionObject.position.z += actionBack * (kind === 'pistol' ? 0.025 : 0.035);
+        } else if (weaponActionType === 'cylinder') {
+            weaponActionObject.rotation.copy(weaponActionBaseRotation);
+            weaponActionObject.rotation.z += actionBack * 0.18;
+        } else {
+            weaponActionObject.position.copy(weaponActionBasePosition);
+            weaponActionObject.position.z += actionBack * (kind === 'marksman' ? 0.045 : 0.032);
+        }
+    }
+
 }
 
 function onKeyDown(event) {
