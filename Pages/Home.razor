@@ -1,0 +1,336 @@
+@page "/"
+@implements IAsyncDisposable
+@inject IJSRuntime JS
+
+<PageTitle>Call of Canyon | Paintball</PageTitle>
+
+<div class="game-shell">
+    <canvas @ref="_canvas" class="world-canvas" aria-label="First-person paintball game"></canvas>
+    <div class="world-shade"></div>
+
+    @if (!_rendererReady && _rendererError is null)
+    {
+        <div class="loading-note">Preparing the canyon...</div>
+    }
+
+    @if (_rendererError is not null)
+    {
+        <div class="error-note" role="alert">
+            <strong>Could not start the 3D scene.</strong>
+            <span>@_rendererError</span>
+        </div>
+    }
+
+    @if (_assetError is not null)
+    {
+        <div class="error-note asset-error" role="alert">
+            <strong>Could not load @_assetError.Value.Name.</strong>
+            <span>@_assetError.Value.Message</span>
+        </div>
+    }
+
+    @if (_screen == Screen.Menu)
+    {
+        <main class="menu-layer">
+            <header class="topbar">
+                <a class="brand" href="/" aria-label="Call of Canyon home">
+                    <span class="brand-mark">C</span>
+                    <span>CALL OF <b>CANYON</b></span>
+                </a>
+                <div class="topbar-tag"><span class="status-dot"></span> PRIVATE PRACTICE</div>
+            </header>
+
+            <section class="menu-content">
+                <div class="eyebrow"><span></span> PAINTBALL FIELD // COLORADO</div>
+                <h1>Own the<br /><em>high ground.</em></h1>
+                <p class="lead">A quick run through the canyon. Pick a marker, find the targets, and make every shot count.</p>
+
+                <div class="menu-actions">
+                    <button class="button button-primary" @onclick="OpenLoadoutAsync" disabled="@(!_rendererReady)">
+                        CHOOSE LOADOUT <span aria-hidden="true">→</span>
+                    </button>
+                    <button class="button button-quiet" @onclick="StartMatchAsync" disabled="@(!_rendererReady)">
+                        QUICK PLAY
+                    </button>
+                </div>
+
+                <div class="player-card">
+                    <div class="player-avatar"><span></span><i></i></div>
+                    <div class="player-details">
+                        <label for="player-name">PLAYER</label>
+                        <input id="player-name" maxlength="24" @bind="_player.Name" />
+                        <small>@_player.Team</small>
+                    </div>
+                    <div class="player-health"><span>FIT</span><strong>@_player.Health</strong></div>
+                </div>
+
+                <div class="selected-marker">
+                    <span class="marker-label">EQUIPPED MARKER</span>
+                    <strong>@_loadout.Weapon.Name</strong>
+                    <button class="text-button" @onclick="OpenLoadoutAsync">CHANGE MARKER <span>↗</span></button>
+                </div>
+            </section>
+
+            <footer class="menu-footer">
+                <span>ONE FIELD. SIX TARGETS. YOUR CALL.</span>
+                <span>WASD MOVE&nbsp; · &nbsp;MOUSE AIM&nbsp; · &nbsp;CLICK FIRE</span>
+            </footer>
+        </main>
+    }
+    else if (_screen == Screen.Loadout)
+    {
+        <main class="loadout-layer">
+            <header class="topbar loadout-topbar">
+                <button class="back-button" @onclick="ReturnToMenuAsync"><span>←</span> MAIN MENU</button>
+                <div class="topbar-tag">PLAYER LOADOUT <span class="separator">/</span> @_player.Name</div>
+            </header>
+
+            <section class="loadout-content">
+                <div class="loadout-heading">
+                    <div>
+                        <div class="eyebrow"><span></span> THE GEAR SHED</div>
+                        <h1>Pick your <em>marker.</em></h1>
+                        <p>Every model in the supplied pack is available. Select one to preview it in the field.</p>
+                    </div>
+                    <div class="loadout-selection">
+                        <small>SELECTED</small>
+                        <strong>@_loadout.Weapon.Name</strong>
+                        <span>ASSET: @_loadout.Weapon.FileName</span>
+                    </div>
+                </div>
+
+                <div class="weapon-grid" aria-label="Available marker models">
+                    @for (var index = 0; index < WeaponCatalog.All.Count; index++)
+                    {
+                        var weapon = WeaponCatalog.All[index];
+                        <button class="weapon-card @(_loadout.Weapon.FileName == weapon.FileName ? "selected" : "")"
+                                @onclick="() => SelectWeaponAsync(weapon)"
+                                disabled="@(!_rendererReady)"
+                                aria-pressed="@(_loadout.Weapon.FileName == weapon.FileName)">
+                            <span class="weapon-card-index">@((index + 1).ToString("00"))</span>
+                            <span class="weapon-card-icon" aria-hidden="true">⌁</span>
+                            <strong>@weapon.Name</strong>
+                            <small>@weapon.FileName</small>
+                            <span class="weapon-card-check" aria-hidden="true">✓</span>
+                        </button>
+                    }
+                </div>
+
+                <div class="loadout-bottom">
+                    <div class="loadout-note"><span class="status-dot"></span> MODEL PREVIEW IS LOADED FROM THE ORIGINAL GLB FILE</div>
+                    <button class="button button-primary" @onclick="StartMatchAsync" disabled="@(!_rendererReady)">
+                        DEPLOY TO FIELD <span aria-hidden="true">→</span>
+                    </button>
+                </div>
+            </section>
+        </main>
+    }
+    else
+    {
+        <div class="match-hud">
+            <header class="hud-top">
+                <div class="hud-brand"><span class="brand-mark">C</span><span>CALL OF <b>CANYON</b></span></div>
+                <div class="hud-objective">
+                    <small>FIELD OBJECTIVE</small>
+                    <strong>TAG EVERY TARGET</strong>
+                    <span class="objective-progress"><i style="width: @($"{_match.TargetsHit * 100 / MatchState.TargetCount}%")"></i></span>
+                </div>
+                <button class="hud-exit" @onclick="ReturnToMenuAsync">EXIT MATCH <span>↗</span></button>
+            </header>
+
+            <div class="match-stats">
+                <div><small>RUNNER</small><strong>@_player.Name</strong><span>@_player.Team</span></div>
+                <div><small>TAGS</small><strong>@_match.TargetsHit<span class="stat-total"> / @MatchState.TargetCount</span></strong></div>
+                <div class="health-stat"><small>FITNESS</small><strong>@_player.Health<span class="health-unit">%</span></strong><span class="health-track"><i></i></span></div>
+            </div>
+
+            <div class="aim-reticle" aria-hidden="true"><i></i><b></b><i></i><b></b></div>
+            <div class="bottom-hud">
+                <div class="ammo-panel">
+                    <small>MARKER / @_loadout.Weapon.Name</small>
+                    <strong>@_match.Ammo<span> / @MatchState.MagazineSize</span></strong>
+                    <div class="ammo-pips">
+                        @for (var index = 0; index < MatchState.MagazineSize; index++)
+                        {
+                            <i class="@(index < _match.Ammo ? "loaded" : "")"></i>
+                        }
+                    </div>
+                </div>
+                <div class="control-hint"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><span>MOVE</span><kbd>R</kbd><span>RELOAD</span></div>
+            </div>
+
+            @if (_match.IsComplete)
+            {
+                <section class="victory-card" role="status">
+                    <div class="eyebrow"><span></span> FIELD CLEAR</div>
+                    <h2>Nice run,<br /><em>@_player.Name.</em></h2>
+                    <p>You tagged every target in the canyon.</p>
+                    <button class="button button-primary" @onclick="StartMatchAsync">RUN IT AGAIN <span>→</span></button>
+                    <button class="text-button" @onclick="ReturnToMenuAsync">BACK TO MENU</button>
+                </section>
+            }
+
+            @if (!_match.IsComplete)
+            {
+                <div class="pointer-hint">CLICK THE FIELD TO LOCK MOUSE <span>·</span> TAG THE COLOR TARGETS</div>
+            }
+        </div>
+    }
+</div>
+
+@code {
+    private enum Screen
+    {
+        Menu,
+        Loadout,
+        Match
+    }
+
+    private readonly PlayerModel _player = new();
+    private readonly LoadoutSelection _loadout = new(WeaponCatalog.All[0]);
+    private readonly MatchState _match = new();
+    private ElementReference _canvas;
+    private IJSObjectReference? _module;
+    private DotNetObjectReference<Home>? _dotNetReference;
+    private Screen _screen = Screen.Menu;
+    private bool _rendererReady;
+    private string? _rendererError;
+    private (string Name, string Message)? _assetError;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender)
+        {
+            return;
+        }
+
+        try
+        {
+            _module = await JS.InvokeAsync<IJSObjectReference>("import", "./js/game.js");
+            _dotNetReference = DotNetObjectReference.Create(this);
+            await _module.InvokeVoidAsync("initialize", _canvas, _loadout.Weapon.FileName, _dotNetReference);
+            _rendererReady = true;
+        }
+        catch (Exception exception) when (exception is JSException or InvalidOperationException)
+        {
+            _rendererError = exception.Message;
+        }
+
+        StateHasChanged();
+    }
+
+    private async Task OpenLoadoutAsync()
+    {
+        _screen = Screen.Loadout;
+        await SetMenuModeAsync();
+    }
+
+    private async Task ReturnToMenuAsync()
+    {
+        _screen = Screen.Menu;
+        await SetMenuModeAsync();
+    }
+
+    private async Task SetMenuModeAsync()
+    {
+        if (_module is not null)
+        {
+            await _module.InvokeVoidAsync("setMenuMode");
+        }
+    }
+
+    private async Task SelectWeaponAsync(WeaponAsset weapon)
+    {
+        _loadout.Select(weapon);
+        _assetError = null;
+        if (_module is not null)
+        {
+            await _module.InvokeVoidAsync("selectWeapon", weapon.FileName);
+        }
+    }
+
+    private async Task StartMatchAsync()
+    {
+        _match.Start();
+        _player.ResetMatch();
+        _assetError = null;
+        _screen = Screen.Match;
+        if (_module is not null)
+        {
+            await _module.InvokeVoidAsync("startMatch", _loadout.Weapon.FileName);
+        }
+    }
+
+    [JSInvokable]
+    public async Task<ShotOutcome> Fire(int targetNumber)
+    {
+        var outcome = new ShotOutcome(false, false, _match.IsComplete, _match.Ammo, _match.TargetsHit);
+        await InvokeAsync(() =>
+        {
+            if (!_match.TryFire())
+            {
+                return;
+            }
+
+            var taggedTarget = _match.RegisterHit(targetNumber);
+            if (taggedTarget)
+            {
+                _player.RegisterTag();
+            }
+
+            outcome = new ShotOutcome(true, taggedTarget, _match.IsComplete, _match.Ammo, _match.TargetsHit);
+            StateHasChanged();
+        });
+        return outcome;
+    }
+
+    [JSInvokable]
+    public async Task<bool> BeginReload()
+    {
+        var started = false;
+        await InvokeAsync(() =>
+        {
+            started = _match.BeginReload();
+            StateHasChanged();
+        });
+        return started;
+    }
+
+    [JSInvokable]
+    public async Task<int> CompleteReload()
+    {
+        var ammo = 0;
+        await InvokeAsync(() =>
+        {
+            ammo = _match.CompleteReload();
+            StateHasChanged();
+        });
+        return ammo;
+    }
+
+    [JSInvokable]
+    public Task ReportAssetError(string fileName, string message)
+    {
+        return InvokeAsync(() =>
+        {
+            _assetError = (Path.GetFileNameWithoutExtension(fileName), message);
+            StateHasChanged();
+        });
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _dotNetReference?.Dispose();
+        if (_module is not null)
+        {
+            try
+            {
+                await _module.InvokeVoidAsync("dispose");
+                await _module.DisposeAsync();
+            }
+            catch (JSDisconnectedException)
+            {
+            }
+        }
+    }
+}
